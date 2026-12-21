@@ -193,11 +193,27 @@ func (n *subscription) Read() ([]byte, bool) {
 }
 
 func (n *subscription) ReadInbox() ([]byte, string, bool) {
+	msg, ok := n.read()
+	if !ok {
+		return nil, "", false
+	}
+	return msg.Data, msg.Subject, true
+}
+
+func (n *subscription) ReadReply() ([]byte, string, bool) {
+	msg, ok := n.read()
+	if !ok {
+		return nil, "", false
+	}
+	return msg.Data, msg.Reply, true
+}
+
+func (n *subscription) read() (*nats.Msg, bool) {
 	select {
 	case msg := <-n.msgChan:
-		return msg.Data, msg.Subject, true
+		return msg, true
 	case <-n.ctx.Done():
-		return nil, "", false
+		return nil, false
 	}
 }
 
@@ -275,11 +291,16 @@ func (n *routerSubscription) write(m *nats.Msg) {
 }
 
 func (n *routerSubscription) Read() ([]byte, bool) {
+	b, _, ok := n.ReadReply()
+	return b, ok
+}
+
+func (n *routerSubscription) ReadReply() ([]byte, string, bool) {
 	msg, ok := <-n.msgChan
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
-	return msg.Data, true
+	return msg.Data, msg.Reply, true
 }
 
 func (n *routerSubscription) Close() error {
