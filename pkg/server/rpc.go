@@ -341,9 +341,9 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) sendResponse(
 
 // A caller that listens per request is answered on that request's own response
 // channel, bids included, where the broker also reports a request nothing
-// received. A broker may rename that channel in transit, so the request's reply
-// subject, when present, takes precedence. Older callers are answered on their
-// shared channel for the message.
+// received. The request's reply subject, when present, takes precedence: a broker
+// may rename the channel in transit. Older callers are answered on their shared
+// channel for the message.
 func answerChannel(service string, ir *internal.Request, reply string, shared func(service, clientID string) bus.Channel) bus.Channel {
 	if ir.PerRequestReply {
 		if reply != "" {

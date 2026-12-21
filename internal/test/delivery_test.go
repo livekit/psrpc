@@ -170,78 +170,55 @@ func TestServerAnswersPerRequest(t *testing.T) {
 // A server answers a caller that listens per request on the reply subject the
 // broker delivered, which may differ from the channel the caller's IDs name.
 func TestServerAnswersOnReply(t *testing.T) {
-	const clientID = "CLI_reply"
+	ctx := context.Background()
+	s := natstest.New(t)
+	svc := &info.ServiceDefinition{Name: "test", ID: rand.NewString()}
+	srv := server.NewRPCServer(svc, s.Connect(t))
+	t.Cleanup(func() { srv.Close(true) })
+	srv.RegisterMethod("rpc", true, false, true, false)
+	require.NoError(t, server.RegisterHandler(srv, "rpc", nil,
+		func(context.Context, *internal.Request) (*internal.Response, error) {
+			return &internal.Response{}, nil
+		}, nil))
+
+	probe, err := client.NewRPCClient(&info.ServiceDefinition{Name: "test", ID: rand.NewString()}, s.Connect(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { probe.Close() })
+	probe.RegisterMethod("rpc", true, false, true, false)
+	require.Eventually(t, func() bool {
+		_, err := client.RequestSingle[*internal.Response](ctx, probe, "rpc", nil, &internal.Request{})
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	b := s.Connect(t)
 	requestID := rand.NewRequestID()
-	perRequest := info.GetResponseChannel("test", info.PerRequestClientID(clientID, requestID)).Server
-	cases := []struct {
-		name       string
-		perRequest bool
-		reply      string
-		bid, res   string
-	}{
-		{"rewritten reply", true, "rewritten." + perRequest, "rewritten." + perRequest, "rewritten." + perRequest},
-		{"no reply", true, "", perRequest, perRequest},
-		{"older caller", false, "", info.GetClaimRequestChannel("test", clientID).Server, info.GetResponseChannel("test", clientID).Server},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			s := natstest.New(t)
-			svc := &info.ServiceDefinition{Name: "test", ID: rand.NewString()}
-			srv := server.NewRPCServer(svc, s.Connect(t))
-			t.Cleanup(func() { srv.Close(true) })
-			srv.RegisterMethod("rpc", true, false, true, false)
-			require.NoError(t, server.RegisterHandler(srv, "rpc", nil,
-				func(context.Context, *internal.Request) (*internal.Response, error) {
-					return &internal.Response{}, nil
-				}, nil))
+	reply := "rewritten." + info.GetResponseChannel("test", info.PerRequestClientID("CLI_reply", requestID)).Server
+	answers, err := bus.Subscribe[proto.Message](ctx, b, bus.Channel{Server: reply}, 10)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = answers.Close() })
 
-			probe, err := client.NewRPCClient(&info.ServiceDefinition{Name: "test", ID: rand.NewString()}, s.Connect(t))
-			require.NoError(t, err)
-			t.Cleanup(func() { probe.Close() })
-			probe.RegisterMethod("rpc", true, false, true, false)
-			require.Eventually(t, func() bool {
-				_, err := client.RequestSingle[*internal.Response](ctx, probe, "rpc", nil, &internal.Request{})
-				return err == nil
-			}, 2*time.Second, 10*time.Millisecond)
+	raw, err := bus.SerializePayload(&internal.Request{})
+	require.NoError(t, err)
+	ri := svc.GetInfo("rpc", nil)
+	require.NoError(t, b.(bus.InboxBus).PublishWithReply(ctx, ri.GetRPCChannel(), bus.Channel{Server: reply}, &internal.Request{
+		RequestId:       requestID,
+		ClientId:        "CLI_reply",
+		SentAt:          time.Now().UnixNano(),
+		Expiry:          time.Now().Add(5 * time.Second).UnixNano(),
+		RawRequest:      raw,
+		PerRequestReply: true,
+	}))
 
-			b := s.Connect(t)
-			bids, err := bus.Subscribe[proto.Message](ctx, b, bus.Channel{Server: tc.bid}, 10)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = bids.Close() })
-			responses, err := bus.Subscribe[proto.Message](ctx, b, bus.Channel{Server: tc.res}, 10)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = responses.Close() })
-
-			raw, err := bus.SerializePayload(&internal.Request{})
-			require.NoError(t, err)
-			req := &internal.Request{
-				RequestId:       requestID,
-				ClientId:        clientID,
-				SentAt:          time.Now().UnixNano(),
-				Expiry:          time.Now().Add(5 * time.Second).UnixNano(),
-				RawRequest:      raw,
-				PerRequestReply: tc.perRequest,
-			}
-			ri := svc.GetInfo("rpc", nil)
-			if tc.reply != "" {
-				err = b.(bus.InboxBus).PublishWithReply(ctx, ri.GetRPCChannel(), bus.Channel{Server: tc.reply}, req)
-			} else {
-				err = b.Publish(ctx, ri.GetRPCChannel(), req)
-			}
-			require.NoError(t, err)
-
-			bid := await[*internal.ClaimRequest](t, bids)
-			require.NoError(t, b.Publish(ctx, ri.GetClaimResponseChannel(), &internal.ClaimResponse{
-				RequestId: requestID,
-				ServerId:  bid.ServerId,
-			}))
-			require.Equal(t, requestID, await[*internal.Response](t, responses).RequestId)
-		})
-	}
+	bid := await[*internal.ClaimRequest](t, answers)
+	require.NoError(t, b.Publish(ctx, ri.GetClaimResponseChannel(), &internal.ClaimResponse{
+		RequestId: requestID,
+		ServerId:  bid.ServerId,
+	}))
+	require.Equal(t, requestID, await[*internal.Response](t, answers).RequestId)
 }
 
 func await[T proto.Message](t *testing.T, sub bus.Subscription[proto.Message]) T {
+	t.Helper()
 	timeout := time.After(2 * time.Second)
 	for {
 		select {

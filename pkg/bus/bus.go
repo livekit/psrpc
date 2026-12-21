@@ -70,8 +70,8 @@ type InboxReader interface {
 	ReadInbox() ([]byte, string, bool)
 }
 
-// replyReader also reports each payload's reply subject, empty when it has none.
-type replyReader interface {
+// ReplyReader also reports each payload's reply subject, empty when it has none.
+type ReplyReader interface {
 	Reader
 	ReadReply() ([]byte, string, bool)
 }

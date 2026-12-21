@@ -87,7 +87,7 @@ func (s *subscription[MessageType, Out]) forward(maxSize int) {
 			b, subject, ok := ir.ReadInbox()
 			return b, subject, "", ok
 		}
-	} else if rr, ok := s.sub.(replyReader); ok {
+	} else if rr, ok := s.sub.(ReplyReader); ok {
 		read = func() ([]byte, string, string, bool) {
 			b, reply, ok := rr.ReadReply()
 			return b, "", reply, ok
