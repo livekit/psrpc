@@ -41,7 +41,7 @@ type rpcHandlerImpl[RequestType proto.Message, ResponseType proto.Message] struc
 	affinityFunc AffinityFunc[RequestType]
 
 	mu          sync.RWMutex
-	requestSub  bus.Subscription[*internal.Request]
+	requestSub  bus.Subscription[bus.Received[*internal.Request]]
 	claimSub    bus.Subscription[*internal.ClaimResponse]
 	claims      map[string]chan *internal.ClaimResponse
 	handling    sync.WaitGroup
@@ -71,16 +71,16 @@ func newRPCHandler[RequestType proto.Message, ResponseType proto.Message](
 
 	ctx := context.Background()
 
-	var requestSub bus.Subscription[*internal.Request]
+	var requestSub bus.Subscription[bus.Received[*internal.Request]]
 	var claimSub bus.Subscription[*internal.ClaimResponse]
 	var err error
 
 	if i.Queue {
-		requestSub, err = bus.SubscribeQueue[*internal.Request](
+		requestSub, err = bus.SubscribeQueueWithReply[*internal.Request](
 			ctx, s.bus, i.GetRPCChannel(), s.ChannelSize,
 		)
 	} else {
-		requestSub, err = bus.Subscribe[*internal.Request](
+		requestSub, err = bus.SubscribeWithReply[*internal.Request](
 			ctx, s.bus, i.GetRPCChannel(), s.ChannelSize,
 		)
 	}
@@ -138,13 +138,14 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) run(s *RPCServer) {
 			case <-h.complete:
 				return
 
-			case ir, ok := <-requests:
+			case r, ok := <-requests:
 				if !ok {
 					// Closed while draining: stop selecting it, or the loop spins.
 					requests = nil
 					close(h.drained)
 					continue
 				}
+				ir := r.Message
 				if ir == nil {
 					continue
 				}
@@ -157,7 +158,7 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) run(s *RPCServer) {
 					h.handling.Add(1)
 					go func() {
 						defer h.handling.Done()
-						if err := h.handleRequest(s, ir); err != nil {
+						if err := h.handleRequest(s, ir, r.Reply); err != nil {
 							logger.Error(err, "failed to handle request", "requestID", ir.RequestId)
 						}
 					}()
@@ -187,6 +188,7 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) run(s *RPCServer) {
 func (h *rpcHandlerImpl[RequestType, ResponseType]) handleRequest(
 	s *RPCServer,
 	ir *internal.Request,
+	reply string,
 ) error {
 	head := &metadata.Header{
 		RemoteID: ir.ClientId,
@@ -201,12 +203,12 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) handleRequest(
 	if err != nil {
 		var res ResponseType
 		err = psrpc.NewError(psrpc.MalformedRequest, err)
-		_ = h.sendResponse(s, ctx, ir, res, err)
+		_ = h.sendResponse(s, ctx, ir, reply, res, err)
 		return err
 	}
 
 	if h.i.RequireClaim {
-		if claimed, err := h.claimRequest(s, ctx, ir, req); err != nil {
+		if claimed, err := h.claimRequest(s, ctx, ir, reply, req); err != nil {
 			return err
 		} else if !claimed {
 			return nil
@@ -215,13 +217,14 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) handleRequest(
 
 	// call handler function and return response
 	response, err := h.handler(ctx, req)
-	return h.sendResponse(s, ctx, ir, response, err)
+	return h.sendResponse(s, ctx, ir, reply, response, err)
 }
 
 func (h *rpcHandlerImpl[RequestType, ResponseType]) claimRequest(
 	s *RPCServer,
 	ctx context.Context,
 	ir *internal.Request,
+	reply string,
 	req RequestType,
 ) (bool, error) {
 
@@ -256,7 +259,7 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) claimRequest(
 		h.mu.Unlock()
 	}()
 
-	err := s.bus.Publish(ctx, answerChannel(s.Name, ir, info.GetClaimRequestChannel), &internal.ClaimRequest{
+	err := s.bus.Publish(ctx, answerChannel(s.Name, ir, reply, info.GetClaimRequestChannel), &internal.ClaimRequest{
 		RequestId: ir.RequestId,
 		ServerId:  s.ID,
 		Affinity:  affinity,
@@ -298,6 +301,7 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) sendResponse(
 	s *RPCServer,
 	ctx context.Context,
 	ir *internal.Request,
+	reply string,
 	response proto.Message,
 	err error,
 ) error {
@@ -332,14 +336,19 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) sendResponse(
 		}
 	}
 
-	return s.bus.Publish(ctx, answerChannel(s.Name, ir, info.GetResponseChannel), res)
+	return s.bus.Publish(ctx, answerChannel(s.Name, ir, reply, info.GetResponseChannel), res)
 }
 
 // A caller that listens per request is answered on that request's own response
 // channel, bids included, where the broker also reports a request nothing
-// received. Older callers are answered on their shared channel for the message.
-func answerChannel(service string, ir *internal.Request, shared func(service, clientID string) bus.Channel) bus.Channel {
+// received. The request's reply subject, when present, takes precedence: a broker
+// may rename the channel in transit. Older callers are answered on their shared
+// channel for the message.
+func answerChannel(service string, ir *internal.Request, reply string, shared func(service, clientID string) bus.Channel) bus.Channel {
 	if ir.PerRequestReply {
+		if reply != "" {
+			return bus.Channel{Server: reply}
+		}
 		return info.GetResponseChannel(service, info.PerRequestClientID(ir.ClientId, ir.RequestId))
 	}
 	return shared(service, ir.ClientId)

@@ -20,15 +20,31 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type Subscription[MessageType proto.Message] interface {
+type Subscription[MessageType any] interface {
 	Channel() <-chan MessageType
 	Close() error
 }
 
-type subscription[MessageType proto.Message] struct {
+// Received is a message with the reply subject it arrived with, empty when it
+// had none.
+type Received[MessageType proto.Message] struct {
+	Message MessageType
+	Reply   string
+}
+
+func identity[MessageType proto.Message](msg MessageType, _ string) MessageType {
+	return msg
+}
+
+func received[MessageType proto.Message](msg MessageType, reply string) Received[MessageType] {
+	return Received[MessageType]{Message: msg, Reply: reply}
+}
+
+type subscription[MessageType proto.Message, Out any] struct {
 	sub        Reader
 	unanswered func(subject string) MessageType
-	c          chan MessageType
+	wrap       func(msg MessageType, reply string) Out
+	c          chan Out
 	done       chan struct{}
 	complete   chan struct{}
 	closeOnce  sync.Once
@@ -36,19 +52,21 @@ type subscription[MessageType proto.Message] struct {
 }
 
 func newSubscription[MessageType proto.Message](sub Reader, size int, maxSize int) Subscription[MessageType] {
-	return startSubscription[MessageType](sub, size, maxSize, nil)
+	return startSubscription(sub, size, maxSize, nil, identity[MessageType])
 }
 
-func startSubscription[MessageType proto.Message](
+func startSubscription[MessageType proto.Message, Out any](
 	sub Reader,
 	size int,
 	maxSize int,
 	unanswered func(subject string) MessageType,
-) Subscription[MessageType] {
-	s := &subscription[MessageType]{
+	wrap func(msg MessageType, reply string) Out,
+) Subscription[Out] {
+	s := &subscription[MessageType, Out]{
 		sub:        sub,
 		unanswered: unanswered,
-		c:          make(chan MessageType, size),
+		wrap:       wrap,
+		c:          make(chan Out, size),
 		done:       make(chan struct{}),
 		complete:   make(chan struct{}),
 	}
@@ -56,20 +74,28 @@ func startSubscription[MessageType proto.Message](
 	return s
 }
 
-func (s *subscription[MessageType]) forward(maxSize int) {
+func (s *subscription[MessageType, Out]) forward(maxSize int) {
 	defer close(s.complete)
 	defer close(s.c)
 
-	read := func() ([]byte, string, bool) {
-		b, ok := s.sub.Read()
-		return b, "", ok
+	read := func() (b []byte, subject, reply string, ok bool) {
+		b, ok = s.sub.Read()
+		return
 	}
 	if ir, ok := s.sub.(InboxReader); ok && s.unanswered != nil {
-		read = ir.ReadInbox
+		read = func() ([]byte, string, string, bool) {
+			b, subject, ok := ir.ReadInbox()
+			return b, subject, "", ok
+		}
+	} else if rr, ok := s.sub.(ReplyReader); ok {
+		read = func() ([]byte, string, string, bool) {
+			b, reply, ok := rr.ReadReply()
+			return b, "", reply, ok
+		}
 	}
 
 	for {
-		b, subject, ok := read()
+		b, subject, reply, ok := read()
 		if !ok {
 			return
 		}
@@ -88,18 +114,18 @@ func (s *subscription[MessageType]) forward(maxSize int) {
 		}
 
 		select {
-		case s.c <- msg:
+		case s.c <- s.wrap(msg, reply):
 		case <-s.done:
 			return
 		}
 	}
 }
 
-func (s *subscription[MessageType]) Channel() <-chan MessageType {
+func (s *subscription[MessageType, Out]) Channel() <-chan Out {
 	return s.c
 }
 
-func (s *subscription[MessageType]) Close() error {
+func (s *subscription[MessageType, Out]) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.done)
 		s.closeErr = s.sub.Close()

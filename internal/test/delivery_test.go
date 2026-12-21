@@ -27,6 +27,7 @@ import (
 
 	"github.com/livekit/psrpc"
 	"github.com/livekit/psrpc/internal"
+	"github.com/livekit/psrpc/pkg/bus"
 	"github.com/livekit/psrpc/pkg/bus/natsbus/natstest"
 	"github.com/livekit/psrpc/pkg/client"
 	"github.com/livekit/psrpc/pkg/info"
@@ -163,5 +164,72 @@ func TestServerAnswersPerRequest(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A server answers a caller that listens per request on the reply subject the
+// broker delivered, which may differ from the channel the caller's IDs name.
+func TestServerAnswersOnReply(t *testing.T) {
+	ctx := context.Background()
+	s := natstest.New(t)
+	svc := &info.ServiceDefinition{Name: "test", ID: rand.NewString()}
+	srv := server.NewRPCServer(svc, s.Connect(t))
+	t.Cleanup(func() { srv.Close(true) })
+	srv.RegisterMethod("rpc", true, false, true, false)
+	require.NoError(t, server.RegisterHandler(srv, "rpc", nil,
+		func(context.Context, *internal.Request) (*internal.Response, error) {
+			return &internal.Response{}, nil
+		}, nil))
+
+	probe, err := client.NewRPCClient(&info.ServiceDefinition{Name: "test", ID: rand.NewString()}, s.Connect(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { probe.Close() })
+	probe.RegisterMethod("rpc", true, false, true, false)
+	require.Eventually(t, func() bool {
+		_, err := client.RequestSingle[*internal.Response](ctx, probe, "rpc", nil, &internal.Request{})
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	b := s.Connect(t)
+	requestID := rand.NewRequestID()
+	reply := "rewritten." + info.GetResponseChannel("test", info.PerRequestClientID("CLI_reply", requestID)).Server
+	answers, err := bus.Subscribe[proto.Message](ctx, b, bus.Channel{Server: reply}, 10)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = answers.Close() })
+
+	raw, err := bus.SerializePayload(&internal.Request{})
+	require.NoError(t, err)
+	ri := svc.GetInfo("rpc", nil)
+	require.NoError(t, b.(bus.InboxBus).PublishWithReply(ctx, ri.GetRPCChannel(), bus.Channel{Server: reply}, &internal.Request{
+		RequestId:       requestID,
+		ClientId:        "CLI_reply",
+		SentAt:          time.Now().UnixNano(),
+		Expiry:          time.Now().Add(5 * time.Second).UnixNano(),
+		RawRequest:      raw,
+		PerRequestReply: true,
+	}))
+
+	bid := await[*internal.ClaimRequest](t, answers)
+	require.NoError(t, b.Publish(ctx, ri.GetClaimResponseChannel(), &internal.ClaimResponse{
+		RequestId: requestID,
+		ServerId:  bid.ServerId,
+	}))
+	require.Equal(t, requestID, await[*internal.Response](t, answers).RequestId)
+}
+
+func await[T proto.Message](t *testing.T, sub bus.Subscription[proto.Message]) T {
+	t.Helper()
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case m := <-sub.Channel():
+			if v, ok := m.(T); ok {
+				return v
+			}
+		case <-timeout:
+			var zero T
+			t.Fatalf("no %T received", zero)
+			return zero
+		}
 	}
 }

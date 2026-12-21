@@ -70,6 +70,12 @@ type InboxReader interface {
 	ReadInbox() ([]byte, string, bool)
 }
 
+// ReplyReader also reports each payload's reply subject, empty when it has none.
+type ReplyReader interface {
+	Reader
+	ReadReply() ([]byte, string, bool)
+}
+
 type MessageBus interface {
 	Publish(ctx context.Context, channel Channel, msg proto.Message) error
 	Subscribe(ctx context.Context, channel Channel, channelSize int) (Reader, error)
@@ -149,6 +155,23 @@ func Subscribe[MessageType proto.Message](
 	return newSubscription[MessageType](sub, channelSize, bus.MaxDecompressedSize()), nil
 }
 
+// SubscribeWithReply is Subscribe that also reports each message's reply
+// subject, where the transport's reader reports one.
+func SubscribeWithReply[MessageType proto.Message](
+	ctx context.Context,
+	bus MessageBus,
+	channel Channel,
+	channelSize int,
+) (Subscription[Received[MessageType]], error) {
+
+	sub, err := bus.Subscribe(ctx, channel, channelSize)
+	if err != nil {
+		return nil, err
+	}
+
+	return startSubscription(sub, channelSize, bus.MaxDecompressedSize(), nil, received[MessageType]), nil
+}
+
 // SubscribeInbox is Subscribe for an InboxBus's wildcard channels. unanswered,
 // if set, stands in a message for each report that nothing received a message
 // replying to the subject it is given.
@@ -165,7 +188,7 @@ func SubscribeInbox[MessageType proto.Message](
 		return nil, err
 	}
 
-	return startSubscription(sub, channelSize, bus.MaxDecompressedSize(), unanswered), nil
+	return startSubscription(sub, channelSize, bus.MaxDecompressedSize(), unanswered, identity[MessageType]), nil
 }
 
 func SubscribeQueue[MessageType proto.Message](
@@ -181,4 +204,21 @@ func SubscribeQueue[MessageType proto.Message](
 	}
 
 	return newSubscription[MessageType](sub, channelSize, bus.MaxDecompressedSize()), nil
+}
+
+// SubscribeQueueWithReply is SubscribeQueue that also reports each message's
+// reply subject, where the transport's reader reports one.
+func SubscribeQueueWithReply[MessageType proto.Message](
+	ctx context.Context,
+	bus MessageBus,
+	channel Channel,
+	channelSize int,
+) (Subscription[Received[MessageType]], error) {
+
+	sub, err := bus.SubscribeQueue(ctx, channel, channelSize)
+	if err != nil {
+		return nil, err
+	}
+
+	return startSubscription(sub, channelSize, bus.MaxDecompressedSize(), nil, received[MessageType]), nil
 }
