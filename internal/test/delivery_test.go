@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 
 	"github.com/livekit/psrpc"
 	"github.com/livekit/psrpc/internal"
+	"github.com/livekit/psrpc/pkg/bus/localbus"
 	"github.com/livekit/psrpc/pkg/bus/natsbus/natstest"
 	"github.com/livekit/psrpc/pkg/client"
 	"github.com/livekit/psrpc/pkg/info"
@@ -164,4 +166,57 @@ func TestServerAnswersPerRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Keeps the claim registered after the server reads its grant, so the copies
+// that follow still find it.
+type slowClaimObserver struct{ recordingObserver }
+
+func (o *slowClaimObserver) OnClaim(info psrpc.RPCInfo, outcome psrpc.ClaimOutcome, wait time.Duration) {
+	time.Sleep(100 * time.Millisecond)
+	o.recordingObserver.OnClaim(info, outcome, wait)
+}
+
+// A bus can deliver one grant several times, as a client retrying a publish
+// that timed out does, and a stray copy can name another server. The server
+// acts on the first and keeps taking requests.
+func TestServerSurvivesRepeatedGrant(t *testing.T) {
+	var repeated atomic.Bool
+	b := testutils.NewTestBus(localbus.New(), testutils.WithPublishInterceptor(
+		func(next testutils.PublishHandler) testutils.PublishHandler {
+			return func(ctx context.Context, channel testutils.Channel, msg proto.Message) error {
+				grant, ok := msg.(*internal.ClaimResponse)
+				if !ok || repeated.Swap(true) {
+					return next(ctx, channel, msg)
+				}
+				stray := &internal.ClaimResponse{RequestId: grant.RequestId, ServerId: rand.NewString()}
+				for _, m := range []proto.Message{grant, grant, grant, stray} {
+					if err := next(ctx, channel, m); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}))
+
+	s := server.NewRPCServer(&info.ServiceDefinition{Name: "test", ID: rand.NewString()}, b,
+		psrpc.WithServerObserver(&slowClaimObserver{}))
+	t.Cleanup(func() { s.Close(true) })
+	c, err := client.NewRPCClient(&info.ServiceDefinition{Name: "test", ID: rand.NewString()}, b)
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+
+	s.RegisterMethod("rpc", false, false, true, false)
+	c.RegisterMethod("rpc", false, false, true, false)
+	require.NoError(t, server.RegisterHandler(s, "rpc", nil,
+		func(context.Context, *internal.Request) (*internal.Response, error) {
+			return &internal.Response{}, nil
+		}, nil))
+
+	for i := range 2 {
+		_, err = client.RequestSingle[*internal.Response](context.Background(), c, "rpc", nil,
+			&internal.Request{}, psrpc.WithRequestTimeout(time.Second))
+		require.NoError(t, err, "request %d", i)
+	}
+	require.True(t, repeated.Load())
 }
