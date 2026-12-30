@@ -177,7 +177,12 @@ func (h *rpcHandlerImpl[RequestType, ResponseType]) run(s *RPCServer) {
 				claimChan, ok := h.claims[claim.RequestId]
 				h.mu.RUnlock()
 				if ok {
-					claimChan <- claim
+					// The claim is read once, and a bus can deliver it more than
+					// once. Blocking on a copy would stop this loop for good.
+					select {
+					case claimChan <- claim:
+					default:
+					}
 				}
 			}
 		}
